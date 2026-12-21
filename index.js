@@ -10,6 +10,13 @@
  * never passes through this process. This server's only job is introducing
  * the two devices to each other and passing their messages back and forth.
  *
+ * Notifications are the one exception: since they can arrive while the
+ * viewer app isn't connected, each room keeps a short in-memory buffer
+ * (last 50) so a reconnecting viewer can catch up on what it missed. This
+ * buffer lives only in memory — it's cleared if the server restarts (free
+ * hosting tiers do this on redeploys or after idle sleep), so it's a
+ * short-term catch-up window, not permanent storage.
+ *
  * Run: node index.js
  * Env: PORT (default 8080), PAIR_SECRET (shared pairing code, required)
  */
@@ -19,6 +26,7 @@ const http = require('http');
 
 const PORT = process.env.PORT || 8080;
 const PAIR_SECRET = process.env.PAIR_SECRET; // set this! shared between both devices
+const NOTIFICATION_BUFFER_SIZE = 50;
 
 if (!PAIR_SECRET) {
   console.error('ERROR: set PAIR_SECRET env var to a long random string shared by both devices.');
@@ -32,11 +40,11 @@ const server = http.createServer((req, res) => {
 
 const wss = new WebSocket.Server({ server });
 
-// rooms: Map<roomCode, { camera: ws|null, viewer: ws|null }>
+// rooms: Map<roomCode, { camera: ws|null, viewer: ws|null, notificationBuffer: [] }>
 const rooms = new Map();
 
 function getRoom(code) {
-  if (!rooms.has(code)) rooms.set(code, { camera: null, viewer: null });
+  if (!rooms.has(code)) rooms.set(code, { camera: null, viewer: null, notificationBuffer: [] });
   return rooms.get(code);
 }
 
@@ -80,21 +88,39 @@ wss.on('connection', (ws) => {
       const other = msg.role === 'camera' ? room.viewer : room.camera;
       send(ws, { type: 'peer-status', connected: !!other });
       if (other) send(other, { type: 'peer-status', connected: true });
+
+      // A reconnecting viewer gets caught up on whatever notifications it
+      // missed while disconnected, instead of them just being lost.
+      if (msg.role === 'viewer' && room.notificationBuffer.length > 0) {
+        send(ws, { type: 'notification-backlog', items: room.notificationBuffer });
+      }
       return;
     }
 
-    // All other messages: relay to the other peer in the same room.
     if (!ws.room || !ws.role) return;
     const room = getRoom(ws.room);
     const other = ws.role === 'camera' ? room.viewer : room.camera;
+
+    // Notifications are buffered regardless of whether the viewer is
+    // currently connected, so they're not simply lost if nobody's looking
+    // at the moment they arrive.
+    if (msg.type === 'notification') {
+      room.notificationBuffer.push(msg);
+      if (room.notificationBuffer.length > NOTIFICATION_BUFFER_SIZE) {
+        room.notificationBuffer.shift();
+      }
+    }
+
+    // All other messages: relay to the other peer in the same room.
     if (!other) {
-      send(ws, { type: 'error', reason: 'peer_offline' });
+      if (msg.type !== 'notification') {
+        send(ws, { type: 'error', reason: 'peer_offline' });
+      }
       return;
     }
 
-    // Relayed message types: offer, answer, ice-candidate, command, status
-    // "command": viewer -> camera, e.g. { type: 'command', action: 'start' | 'stop' | 'restart' | 'flip-camera' | 'flashlight', value: ... }
-    // "status":  camera -> viewer, e.g. { type: 'status', battery: 0.82, streaming: true }
+    // Relayed message types: offer, answer, ice-candidate, command, status,
+    // notification, location, screen-frame, screen-error
     send(other, msg);
   });
 
